@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.1.0 (2026-12-14)
+
+- Hyprland 0.57: windows and desktops in the overview can be clicked and
+  dragged again. In 0.57 the overview's `catchall` bind, which keeps typing
+  away from the hidden focused window, also caught the mouse buttons and the
+  wheel; they now have binds of their own that let them through.
+- Windows that should not be seen no longer show up around the copies (for
+  instance sliding in from the side). Every window of a monitor is hidden while
+  its overview is up, not only the desktop in view: other desktops, scratchpads,
+  windows re-tiled or moved over from another monitor, and a window that opens
+  meanwhile.
+- Moving windows between monitors works both ways and everywhere: drop a
+  window onto another monitor's desktop in its bar, or anywhere on that monitor
+  for the desktop in view there. The window is drawn on the other monitor while
+  it is dragged over it, and that monitor's overview takes it over where it
+  was let go.
+- A window moved to another monitor, or a desktop paged back into view, no
+  longer leaves a blank copy: a capture is never restarted on a used view.
+- Clicks in the last moments of the opening animation count.
+- `Super` + `1`…`0` in the overview switch the desktops of the monitor under
+  the pointer.
+
 ## 1.0.5 (2026-11-11)
 
 - Picking a window, a desktop or `Super` + `1`…`0` in the overview leaves the

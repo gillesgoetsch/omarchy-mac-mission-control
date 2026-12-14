@@ -153,6 +153,12 @@ toggle keys and `SUPER + 1..0` are bound again. `Escape` is a bind as well
 (`key,esc`), and a `catchall` bind swallows every other key so that typing
 cannot reach the hidden window that still has the focus.
 
+Since Hyprland 0.57 a `catchall` also matches the pointer's buttons
+(`mouse:272`…) and the wheel (`mouse_up`…), which took every click from the
+overview. A catchall only fires when no other bind matches, so the submap
+binds each of them with `non_consuming` and `ignore_mods`: they match, do
+nothing, and let the event through (`tests/submap.test.lua` checks this).
+
 The overlay itself never takes the keyboard (`WlrKeyboardFocus.None`). With
 an exclusive layer Hyprland sends every pointer event to that layer, wherever
 the pointer is, so on two monitors the second one's overview could not be
@@ -170,10 +176,22 @@ hold its `wsOf`). Copies that are not shown capture nothing.
 A drag stays with the overlay it started on (the pointer is grabbed while the
 button is down), so past its edge the point is in that overlay's coordinates.
 `dropTarget()` turns it into a global point and asks the overlay of the monitor
-under it for the desktop there (`panelOf`). Dropped onto another monitor's
-desktop, the copy in hand goes, `moveWindow()` updates `wsOf`, and that
-monitor's copy takes over. The Lua's `move()` keeps the real window hidden when
-its new desktop is the one in view under an overlay.
+under it for the desktop there (`panelOf`); anywhere else on another monitor
+means that monitor's desktop in view. While the copy is past its own monitor's
+edge, every other overlay draws a `ghost` of it at the same global place
+(`ghostX/Y/Scale`, bound from the copy in hand).
+
+Dropped onto another monitor, the copy in hand goes, `moveWindow()` updates
+`wsOf`, moves its `geo` into the new monitor (its old coordinates would put the
+copy off that monitor's side), and `handoff` makes that monitor's copy take
+over where it was let go and fly to its slot or into the preview. The real
+window stays hidden: while an overview is up, every window of its monitor is
+(see below).
+
+A ScreencopyView started while its window changes monitor never gets a frame,
+so a moved window is not captured for 600 ms (`recapture`) and its bar
+picture stays live (`crossed`); meanwhile its copies show a still taken when it
+was picked up (`stills`, `grabToImage`).
 
 ### Things that change while it is up
 
@@ -244,6 +262,16 @@ Checked by capturing the real desktop, then the overview held at progress 0
    whole plugin load, and the IPC then answers `unknown`.
 8. **A lower layer `order` is further up.** The overview has -50 so that its
    bar covers bars that also sit on the overlay layer.
+11. **Hide every window of the monitor, not only the ones in view.** The overlay
+    is see-through around the copies. Hiding only the visible desktop's windows
+    let others show through: a desktop sliding in, a window re-tiled after a
+    drop, one moved over from the other monitor, a scratchpad, a window that
+    opened meanwhile (`tests/hide.test.lua`).
+12. **Never give a ScreencopyView its window back.** One that captured a
+    window, was set to `null` and then given the same window again stays blank
+    (Quickshell). Every capture is a `Loader` whose `ScreencopyView` is created
+    afresh each time capturing starts.
+
 9. **Etiquette when testing live:** the overview opens on the screens someone
    is working on, and screenshots capture what they are doing. Ask first,
    delete captures right after.

@@ -15,6 +15,10 @@ end
 local current = ""
 local dispatched
 
+-- The binds made in the overview's submap: { key, options } in order.
+local submap_binds
+local in_submap_definition = false
+
 -- Any hl.* or hl.dsp.* not set below is a no-op that returns a no-op.
 local function stub()
   return setmetatable({}, {
@@ -37,6 +41,15 @@ local function fresh(with_api)
     end
   end
   for _, f in ipairs({ "get_windows", "get_monitors", "get_workspaces" }) do hl[f] = function() return {} end end
+  submap_binds = {}
+  hl.define_submap = function(name, fn)
+    in_submap_definition = name == SUBMAP
+    fn()
+    in_submap_definition = false
+  end
+  hl.bind = function(key, _, options)
+    if in_submap_definition then table.insert(submap_binds, { key = key, options = options or {} }) end
+  end
   hl.get_current_submap = with_api ~= false and function() return current end or false -- missing: calling it fails
   dofile(FILE)
 end
@@ -91,5 +104,21 @@ fresh(false)
 open()
 close()
 check("without get_current_submap: enter and leave", current == "" and #dispatched == 2)
+
+-- Hyprland 0.57: a catchall also matches mouse buttons and the wheel. Each of
+-- them needs a bind of its own in the submap that lets it through, or the
+-- overview takes no clicks.
+current = ""
+fresh()
+local passes, catchall = {}, false
+for _, b in ipairs(submap_binds) do
+  if b.key == "catchall" then catchall = true end
+  if b.options.non_consuming and b.options.ignore_mods then passes[b.key] = true end
+end
+local all = catchall
+for _, key in ipairs({ "mouse:272", "mouse:273", "mouse:274", "mouse_up", "mouse_down", "mouse_left", "mouse_right" }) do
+  all = all and passes[key] == true
+end
+check("submap: the pointer's buttons and wheel pass the catchall", all)
 
 if failed > 0 then os.exit(1) end

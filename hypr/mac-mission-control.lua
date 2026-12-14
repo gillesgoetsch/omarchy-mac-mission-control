@@ -166,9 +166,16 @@ local function titlebar_colors()
 end
 local TITLEBAR, TITLE = titlebar_colors()
 
+-- The monitor a window belongs to: its workspace's. (A window's own monitor
+-- can lag behind its workspace's, after a monitor came or went.)
+local function monitor_of(w)
+  local ws = w.workspace
+  return (ws and ws.monitor) or w.monitor
+end
+
 local function listed(w)
   local ws = w.workspace
-  return w.mapped and not w.hidden and ws and shown(ws.id) and real(w.monitor)
+  return w.mapped and not w.hidden and ws and not ws.special and shown(ws.id) and real(monitor_of(w))
     and type(w.at) == "table" and type(w.size) == "table"
 end
 
@@ -208,7 +215,7 @@ local function snapshot()
   for _, w in ipairs(hl.get_windows() or {}) do
     if listed(w) then
       emit(string.format("w,%s,%d,%d,%d,%d,%d,%s,%d,%d,%d,%d,%d", w.address, w.at.x, w.at.y, w.size.x, w.size.y,
-        w.workspace.id, w.monitor.name, w.floating and 1 or 0, w.fullscreen or 0, w.pinned and 1 or 0,
+        w.workspace.id, monitor_of(w).name, w.floating and 1 or 0, w.fullscreen or 0, w.pinned and 1 or 0,
         has_tag(w, FLOATING_TAG) and 1 or 0, (active and active.address == w.address) and 1 or 0))
     end
   end
@@ -225,13 +232,18 @@ local function show_windows(monitor)
   end
 end
 
+-- Every window of the monitor, not only the ones in view: the overview is
+-- see-through around its copies, so anything that comes into view while it is
+-- up (a desktop sliding in, a scratchpad, a window re-tiled after a drop, one
+-- moved over from another monitor) must already be hidden.
+local function on_monitor(w, monitor)
+  local m = monitor_of(w)
+  return (m and m.name == monitor) or (w.monitor and w.monitor.name == monitor)
+end
+
 local function hide_windows(monitor)
   for _, w in ipairs(hl.get_windows() or {}) do
-    local ws = w.workspace
-    if w.mapped and ws and w.monitor and w.monitor.name == monitor and (ws.visible or w.pinned)
-        and not has_tag(w, HIDDEN_TAG) then
-      tag(w, true)
-    end
+    if w.mapped and on_monitor(w, monitor) and not has_tag(w, HIDDEN_TAG) then tag(w, true) end
   end
 end
 
@@ -351,6 +363,7 @@ mac_mission_control = {
       for _, w in ipairs(hl.get_windows() or {}) do
         if w.mapped and w.workspace and w.workspace.id == id and not has_tag(w, HIDDEN_TAG) then tag(w, true) end
       end
+      for name in pairs(up) do hide_windows(name) end
     end
     switching = true
     if type(slide) == "table" then hl.animation({ leaf = "workspaces", enabled = false }) end
@@ -364,17 +377,17 @@ mac_mission_control = {
   -- A window dragged onto a desktop: it leaves the overview, so it is shown
   -- again, and it goes in front of what is there already.
   move = function(address, id)
-    -- Onto the desktop in view on a monitor whose overview is up (another
-    -- monitor's): there the copy stands in for it, so it stays hidden.
-    local in_view = false
-    for _, m in ipairs(hl.get_monitors() or {}) do
-      if up[m.name] and m.active_workspace and m.active_workspace.id == id then in_view = true end
-    end
-    if not in_view then
-      hl.dispatch(hl.dsp.window.tag({ tag = "-" .. HIDDEN_TAG, window = sel(address) }))
-    end
     hl.dispatch(hl.dsp.window.move({ workspace = tostring(id), follow = false, window = sel(address) }))
     hl.dispatch(hl.dsp.window.alter_zorder({ mode = "top", window = sel(address) }))
+    -- Every window of a monitor whose overview is up stays hidden (its copy
+    -- stands in for it); one that went to a monitor without (demo mode) shows.
+    -- A desktop that did not exist yet is only made by the move, so this is
+    -- decided after it.
+    local w = hl.get_window(sel(address))
+    local m = w and monitor_of(w)
+    if not (m and up[m.name]) then
+      hl.dispatch(hl.dsp.window.tag({ tag = "-" .. HIDDEN_TAG, window = sel(address) }))
+    end
   end,
 
   -- SUPER/CTRL + W over a window in the overview.
@@ -519,8 +532,16 @@ mac_mission_control.handlers = {
   end,
 
   -- A window that opens while the overview is up belongs on screen: leave.
-  window_open = function()
-    if hidden then emit("leave") end
+  -- Until the overview is gone it is hidden like the others, so it does not
+  -- show through around the copies.
+  window_open = function(window)
+    if not hidden then return end
+    if window and window.address then
+      local w = hl.get_window(sel(window.address))
+      local m = w and monitor_of(w)
+      if w and m and up[m.name] and not has_tag(w, HIDDEN_TAG) then tag(w, true) end
+    end
+    emit("leave")
   end,
 
   -- A workspace switched to from outside (a key, a bar) while the overview is
@@ -576,8 +597,11 @@ mac_mission_control.handlers = {
   toggle = toggle,
   key = function(which) emit("key," .. which) end,
   -- SUPER + 1..0 in the overview: that desktop of the monitor, and the overview goes along.
+  -- The overview never has the keyboard focus, so the monitor is the one under
+  -- the pointer, not the one with the focused (hidden) window.
   desktop = function(n)
-    no_warp(function() hl.dispatch(hl.dsp.focus({ workspace = tostring(n + block(hl.get_active_monitor())) })) end)
+    local m = hl.get_monitor_at_cursor() or hl.get_active_monitor()
+    no_warp(function() hl.dispatch(hl.dsp.focus({ workspace = tostring(n + block(m)) })) end)
   end,
 }
 
@@ -595,7 +619,9 @@ end
 -- bind on that key, the user's own included, and segfaults the compositor on
 -- a handle whose bind is already gone. So the hooks stay and call whichever
 -- load of this file is live; one that is switched off makes them do nothing.
-local HOOKS = 2 -- raise when the hooks themselves change: an older set then needs a config reload
+local MOUSE_EVENTS = { "mouse:272", "mouse:273", "mouse:274", "mouse:275", "mouse:276", "mouse:277",
+  "mouse_up", "mouse_down", "mouse_left", "mouse_right" }
+local HOOKS = 3 -- raise when the hooks themselves change: an older set then needs a config reload
 if mac_mission_control_hooks == nil then
   mac_mission_control_hooks = HOOKS
 
@@ -611,7 +637,7 @@ if mac_mission_control_hooks == nil then
   hl.on("layer.closed", function(layer) call("layer_closed", layer) end)
   hl.on("window.close", function(window) call("window_gone", window) end)
   hl.on("window.destroy", function(window) call("window_gone", window) end)
-  hl.on("window.open", function() call("window_open") end)
+  hl.on("window.open", function(window) call("window_open", window) end)
   hl.on("workspace.active", function() call("workspace_active") end)
 
   hl.gesture({
@@ -644,6 +670,14 @@ if mac_mission_control_hooks == nil then
     -- pointer on its own monitor), so Escape is a bind too, and every other key
     -- stops here instead of reaching the hidden window that has the focus.
     hl.bind("Escape", function() call("key", "esc") end, { description = "Mission Control: leave" })
+    -- Since Hyprland 0.57 a catchall also matches mouse buttons and the wheel,
+    -- which took every click from the overview. A catchall only fires when no
+    -- other bind matches, so the pointer's events get binds of their own that
+    -- let them through (non_consuming), with any modifiers held.
+    for _, button in ipairs(MOUSE_EVENTS) do
+      hl.bind(button, function() end, { non_consuming = true, ignore_mods = true,
+        description = "Mission Control: the pointer reaches the overview" })
+    end
     hl.bind("catchall", function() end, { description = "Mission Control: other keys do nothing" })
   end)
 

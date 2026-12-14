@@ -25,7 +25,11 @@ if [ -n "$lua" ]; then
   HOME="$t" XDG_RUNTIME_DIR="" "$lua" "$REPO/tests/submap.test.lua" | sed 's/^/      /'
   s="${PIPESTATUS[0]}"; rm -rf "$t"
   [ "$s" -eq 0 ] && ok "submap: entered and left, also after a config reload" || bad "submap"
-else echo "skip  submap (no lua)"; fi
+  t="$(mktemp -d)"
+  HOME="$t" XDG_RUNTIME_DIR="" "$lua" "$REPO/tests/hide.test.lua" | sed 's/^/      /'
+  s="${PIPESTATUS[0]}"; rm -rf "$t"
+  [ "$s" -eq 0 ] && ok "hiding: every window of a monitor under the overview" || bad "hiding"
+else echo "skip  submap, hiding (no lua)"; fi
 node="$(mise which node 2>/dev/null || command -v node)"
 if [ -n "$node" ]; then "$node" "$REPO/tests/layout.test.js" | sed 's/^/      /'; [ "${PIPESTATUS[0]}" -eq 0 ] && ok "layout: no overlaps, inside the area" || bad "layout"; else echo "skip  layout (no node)"; fi
 

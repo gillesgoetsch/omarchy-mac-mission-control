@@ -59,7 +59,7 @@ omarchy plugin add https://github.com/gillesgoetsch/omarchy-mac-mission-control.
 
 Then swipe up with four fingers, or press `Ctrl` + `↑`.
 
-Needs Omarchy 4 with its Lua Hyprland config (Hyprland 0.56 or newer) and a
+Needs Omarchy 4 with its Lua Hyprland config (Hyprland 0.56 or newer; 0.57 needs 1.1.0) and a
 touchpad that reports four fingers for the gestures. The keys work without one.
 
 Update with `omarchy plugin update mac.missioncontrol`, remove with

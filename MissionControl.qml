@@ -57,6 +57,9 @@ Item {
   property real catchUp: 0.07
   readonly property real progress: hiddenAck ? Math.max(0, raw) : 0
   readonly property bool interactive: phase === "open"
+  // Clicks and drags count once the windows have spread, before the spring
+  // has come fully to rest: a click in its last moments is not lost.
+  readonly property bool pickable: interactive || (phase === "settling" && hiddenAck && spring.target >= 1 && raw > 0.9)
   property bool grabKeys: false
 
   property var pending: null         // snapshot being received
@@ -70,6 +73,41 @@ Item {
   property var panelLists: ({})
   property var panelOf: ({})         // screen name -> its PanelWindow, for drops across monitors
   property string dropMonitor: ""    // monitor of the desktop under a dragged window
+  // A window in the hand is drawn by its own monitor's overview; past that
+  // monitor's edge every other overview draws it too, at the same place on
+  // the desktop (global logical pixels).
+  property var ghostWindow: null
+  property string ghostFrom: ""
+  property real ghostX: 0
+  property real ghostY: 0
+  property real ghostScale: 1
+  // Let go over another monitor: that monitor's overview takes the window
+  // over where it is and flies it home.
+  signal handoff(string address, string monitorName, int id, real x, real y, real s)
+  // A capture that starts while its window changes monitor never delivers a
+  // frame. Windows moved to another monitor are not captured for a moment
+  // (address -> true), and then captured afresh, on the new one.
+  property var recapture: ({})
+  // ... and their pictures in the bar stay live: a still taken while the
+  // window is still settling on its new monitor can come out empty.
+  property var crossed: ({})
+  // A still of a window taken as it is picked up, shown by its copies while
+  // they have no picture of their own yet (address -> ItemGrabResult).
+  property var stills: ({})
+  function keepStill(address, item) {
+    if (!item) return
+    item.grabToImage(function(result) {
+      if (root.phase === "closed") return
+      var stills = Object.assign({}, root.stills)
+      stills[address] = result
+      root.stills = stills
+    })
+  }
+  Timer {
+    id: recaptureDelay
+    interval: 600
+    onTriggered: root.recapture = ({})
+  }
   property var spaces: ({})          // name -> [workspace id]
   property var wsOf: ({})            // address -> workspace id (changes when a window is dragged to a desktop)
   property var gone: ({})            // address -> true: closed while the overview is up
@@ -497,6 +535,12 @@ Item {
     root.lifted = ""
     root.dropSpace = -1
     root.dropMonitor = ""
+    root.ghostWindow = null
+    root.ghostFrom = ""
+    root.recapture = ({})
+    root.crossed = ({})
+    root.stills = ({})
+    recaptureDelay.stop()
     root.hoverAddress = ""
     root.fadeMonitor = ""
     root.fade = 1
@@ -669,7 +713,11 @@ Item {
       var m = root.monitors[name]
       if (gx < m.x || gx >= m.x + m.w || gy < m.y || gy >= m.y + m.h) continue
       var target = root.panelOf[name]
-      return { monitor: name, id: target ? target.spaceAt(gx - m.x, gy - m.y) : -1 }
+      var id = target ? target.spaceAt(gx - m.x, gy - m.y) : -1
+      // Anywhere else on another monitor: the desktop in view there, as
+      // macOS does when a window is dragged over to another display.
+      if (id <= 0 && name !== fromMon.name) id = m.activeWs
+      return { monitor: name, id: id }
     }
     return { monitor: fromMon.name, id: -1 }
   }
@@ -794,7 +842,7 @@ Item {
   }
 
   function activate(address) {
-    if (!root.interactive) return
+    if (!root.pickable) return
     root.grabKeys = false
     root.pick(address)
     root.settle(0, 0)
@@ -810,7 +858,7 @@ Item {
   // A desktop picked in the bar: Hyprland switches to it under cover, its
   // windows take the overview's places, and the overview zooms into it.
   function goToSpace(monitorName, id) {
-    if (!root.interactive) return
+    if (!root.pickable) return
     var mon = root.monitors[monitorName]
     if (!mon) return
     if (mon.activeWs === id) {
@@ -864,8 +912,37 @@ Item {
     root.spaces = spaces
   }
 
+  function windowOf(address) {
+    for (var name in root.byMonitor) {
+      var list = root.byMonitor[name]
+      for (var i = 0; i < list.length; i++) if (list[i].address === address) return list[i]
+    }
+    return null
+  }
+
   function moveWindow(address, monitorName, id) {
     if (id <= 0 || root.wsOf[address] === id) return
+    // To another monitor: until Hyprland says where it went, it is where it
+    // was on the old one, kept inside the new one. (Its old coordinates would
+    // put the copy off the side of the new monitor.)
+    var w = root.windowOf(address)
+    var from = w ? root.monitors[root.monitorOf(w)] : null
+    var to = root.monitors[monitorName]
+    if (w && from && to && from.name !== to.name) {
+      var g = root.geo[address] || w
+      var geo = Object.assign({}, root.geo)
+      geo[address] = { x: to.x + Math.max(0, Math.min(to.w - g.w, g.x - from.x)),
+                       y: to.y + Math.max(0, Math.min(to.h - g.h, g.y - from.y)),
+                       w: g.w, h: g.h, bar: g.bar }
+      root.geo = geo
+      var recapture = Object.assign({}, root.recapture)
+      recapture[address] = true
+      root.recapture = recapture
+      var crossed = Object.assign({}, root.crossed)
+      crossed[address] = true
+      root.crossed = crossed
+      recaptureDelay.restart()
+    }
     root.hypr("mac_mission_control.move('" + address + "', " + id + ")")
     var wsOf = Object.assign({}, root.wsOf)
     wsOf[address] = id
@@ -1031,7 +1108,7 @@ Item {
         MouseArea {
           anchors.fill: parent
           enabled: root.active
-          onClicked: if (root.interactive) root.close()
+          onClicked: if (root.pickable) root.close()
         }
 
         // ---------------------------------------------------- windows
@@ -1077,7 +1154,8 @@ Item {
               readonly property bool hovered: root.hoverAddress === address && root.interactive && !root.dragging
               // Nothing of a copy is drawn before it has the window's picture: a
               // frame or titlebar on its own would flash over the real window.
-              readonly property bool solid: view.hasContent || root.hiddenAck
+              readonly property bool solid: thumb.hasContent || root.hiddenAck
+              readonly property bool hasContent: view.item !== null && view.item.hasContent
 
               // In the hand (`dragged`) and on the flight after it is let go the
               // copy is `free`: the point it was grabbed at (gx, gy) stays under
@@ -1122,10 +1200,16 @@ Item {
                 root.dragging = false
                 root.dropSpace = -1
                 root.dropMonitor = ""
-                // Onto another monitor's desktop: this copy goes, that monitor's takes over.
-                if (id > 0 && monitorName && monitorName !== panel.mon.name) {
+                root.ghostWindow = null
+                root.ghostFrom = ""
+                // Onto another monitor's desktop: this copy goes, that monitor's
+                // takes over where it was let go.
+                if (id > 0 && monitorName && monitorName !== panel.mon.name && root.monitors[monitorName]) {
+                  var to = root.monitors[monitorName]
+                  var gx = panel.mon.x + thumb.x, gy = panel.mon.y + thumb.y, gs = thumb.scale
                   thumb.land()
                   root.moveWindow(address, monitorName, id)
+                  root.handoff(address, monitorName, id, gx - to.x, gy - to.y, gs)
                   return
                 }
                 var spot = id > 0 && id !== root.wsOf[address]
@@ -1154,10 +1238,45 @@ Item {
                   thumb.dragged = true
                   root.dragging = true
                   root.lifted = thumb.address
+                  root.ghostWindow = thumb.modelData
+                  root.ghostFrom = panel.mon.name
                   thumb.factor = thumb.factorAt(thumb.py)
                   thumb.release(id, monitorName || panel.mon.name)
                 }
               }
+
+              // Taken over from another monitor's overview at (x, y), scale s:
+              // on to its place here, or into the desktop's preview.
+              Connections {
+                target: root
+                function onHandoff(address, monitorName, id, x, y, s) {
+                  if (address !== thumb.address || !panel.mon || panel.mon.name !== monitorName) return
+                  thumb.dragged = false
+                  thumb.gx = 0
+                  thumb.gy = 0
+                  thumb.px = x
+                  thumb.py = y
+                  thumb.factor = s / Math.max(0.01, thumb.ts)
+                  thumb.fly = 0
+                  var spot = id !== panel.mon.activeWs ? bar.landing(id, { x: thumb.fx, y: thumb.fy, w: thumb.width, h: thumb.height }) : null
+                  if (spot) {
+                    thumb.flyX = spot.x; thumb.flyY = spot.y; thumb.flyScale = spot.s
+                  } else {
+                    // Its slot may still be gliding into place: follow it.
+                    thumb.flyX = Qt.binding(function() { return thumb.tx })
+                    thumb.flyY = Qt.binding(function() { return thumb.ty })
+                    thumb.flyScale = Qt.binding(function() { return thumb.ts })
+                  }
+                  thumb.free = true
+                  root.lifted = thumb.address
+                  flight.restart()
+                }
+              }
+
+              // In the hand: where it is, for the other monitors' overviews.
+              Binding { target: root; property: "ghostX"; value: panel.mon ? panel.mon.x + thumb.x : 0; when: thumb.dragged; restoreMode: Binding.RestoreNone }
+              Binding { target: root; property: "ghostY"; value: panel.mon ? panel.mon.y + thumb.y : 0; when: thumb.dragged; restoreMode: Binding.RestoreNone }
+              Binding { target: root; property: "ghostScale"; value: thumb.scale; when: thumb.dragged; restoreMode: Binding.RestoreNone }
 
               function land() {
                 thumb.free = false
@@ -1209,14 +1328,25 @@ Item {
                 border.color: thumb.isActive ? root.deco.activeBorder : root.deco.inactiveBorder
               }
 
-              // Until the copy has a frame.
+              // Until the copy has a frame: the still taken when it was picked
+              // up, if there is one.
+              readonly property var still: root.stills[address] || null
               Rectangle {
                 x: thumb.border
                 y: thumb.border + thumb.barHeight
                 width: thumb.g.w
                 height: thumb.g.h
                 color: Commons.Color.background
-                visible: !view.hasContent && root.hiddenAck
+                visible: !thumb.hasContent && root.hiddenAck && thumb.still === null
+              }
+              Image {
+                x: thumb.border
+                y: thumb.border + thumb.barHeight
+                width: thumb.g.w
+                height: thumb.g.h
+                visible: !thumb.hasContent && thumb.still !== null
+                source: thumb.still ? thumb.still.url : ""
+                fillMode: Image.Stretch
               }
 
               // Titlebar, as omarchy-hyprland-titlebars draws it.
@@ -1260,16 +1390,24 @@ Item {
                 }
               }
 
-              ScreencopyView {
+              // A ScreencopyView that has captured a window and let it go never
+              // shows it again when given it back (Quickshell), so a copy that
+              // starts capturing is always a new one. The same goes for one
+              // whose window moved to another monitor (`recapture`).
+              Loader {
                 id: view
                 x: thumb.border
                 y: thumb.border + thumb.barHeight
                 width: thumb.g.w
                 height: thumb.g.h
-                captureSource: thumb.here || (thumb.wanted && root.quota > thumb.index) ? thumb.modelData.toplevel : null
-                live: root.liveThumbnails && thumb.onStage
-                onHasContentChanged: if (hasContent) root.ready(thumb.address)
-                Component.onCompleted: if (hasContent) root.ready(thumb.address)
+                active: thumb.modelData.toplevel !== null && !root.recapture[thumb.address]
+                        && (thumb.here || (thumb.wanted && root.quota > thumb.index))
+                sourceComponent: ScreencopyView {
+                  captureSource: thumb.modelData.toplevel
+                  live: root.liveThumbnails && thumb.onStage
+                  onHasContentChanged: if (hasContent) root.ready(thumb.address)
+                  Component.onCompleted: if (hasContent) root.ready(thumb.address)
+                }
               }
 
               // Pointer over a window: a ring in the accent color.
@@ -1288,7 +1426,7 @@ Item {
                 id: pointer
                 anchors.fill: parent
                 hoverEnabled: true
-                enabled: root.interactive
+                enabled: root.pickable
                 property real startX: 0
                 property real startY: 0
                 property bool moved: false
@@ -1319,6 +1457,9 @@ Item {
                     thumb.dragged = true
                     root.dragging = true
                     root.lifted = thumb.address
+                    root.ghostWindow = thumb.modelData
+                    root.ghostFrom = panel.mon.name
+                    root.keepStill(thumb.address, view.item)
                     moved = true
                   }
                   thumb.px = p.x
@@ -1336,6 +1477,50 @@ Item {
                 }
                 onCanceled: if (thumb.dragged) thumb.release(-1)
                 onClicked: if (!moved) root.activate(thumb.address)
+              }
+            }
+          }
+
+          // A window in the hand on another monitor, past that one's edge.
+          Item {
+            id: ghost
+            readonly property var w: root.ghostWindow
+            readonly property var g: w ? (root.geo[w.address] || w) : null
+            readonly property bool full: w !== null && w.fullscreen === 2
+            readonly property real barHeight: g && g.bar && !full ? root.deco.bar : 0
+            readonly property real border: full ? 0 : root.deco.border
+            visible: w !== null && panel.mon !== null && root.ghostFrom !== "" && root.ghostFrom !== panel.mon.name
+            x: panel.mon ? root.ghostX - panel.mon.x : 0
+            y: panel.mon ? root.ghostY - panel.mon.y : 0
+            width: g ? g.w + 2 * border : 0
+            height: g ? g.h + barHeight + 2 * border : 0
+            scale: root.ghostScale
+            transformOrigin: Item.TopLeft
+            z: 4000
+            Rectangle {
+              anchors.fill: parent
+              visible: ghost.border > 0
+              color: "transparent"
+              border.width: ghost.border
+              border.color: root.deco.activeBorder
+            }
+            Rectangle {
+              visible: ghost.barHeight > 0
+              x: ghost.border
+              y: ghost.border
+              width: ghost.g ? ghost.g.w : 0
+              height: ghost.barHeight
+              color: root.deco.titlebar
+            }
+            Loader {
+              x: ghost.border
+              y: ghost.border + ghost.barHeight
+              width: ghost.g ? ghost.g.w : 0
+              height: ghost.g ? ghost.g.h : 0
+              active: ghost.visible && ghost.w !== null && ghost.w.toplevel !== null
+              sourceComponent: ScreencopyView {
+                captureSource: ghost.w ? ghost.w.toplevel : null
+                live: true
               }
             }
           }
@@ -1570,13 +1755,28 @@ Item {
                             anchors.fill: parent
                             color: root.deco.titlebar
                           }
-                          ScreencopyView {
+                          Image {
+                            readonly property var still: root.stills[tiny.modelData.address] || null
                             y: tiny.barHeight * mini.k
                             width: parent.width
                             height: tiny.g.h * mini.k
-                            // After the big copies have theirs, so the opening is not held up.
-                            captureSource: tiny.here && root.hiddenAck && root.quota > tiny.index ? tiny.modelData.toplevel : null
-                            live: root.liveThumbnails && entry.current
+                            visible: still !== null && !(tinyView.item && tinyView.item.hasContent)
+                            source: still ? still.url : ""
+                            fillMode: Image.Stretch
+                          }
+                          // After the big copies have theirs, so the opening is not
+                          // held up. (A new view each time: see the big copy's.)
+                          Loader {
+                            id: tinyView
+                            y: tiny.barHeight * mini.k
+                            width: parent.width
+                            height: tiny.g.h * mini.k
+                            active: tiny.here && root.hiddenAck && root.quota > tiny.index && tiny.modelData.toplevel !== null
+                                    && !root.recapture[tiny.modelData.address]
+                            sourceComponent: ScreencopyView {
+                              captureSource: tiny.modelData.toplevel
+                              live: root.liveThumbnails && (entry.current || root.crossed[tiny.modelData.address] === true)
+                            }
                           }
                         }
                       }
@@ -1623,7 +1823,7 @@ Item {
                   id: entryMouse
                   anchors.fill: parent
                   hoverEnabled: true
-                  enabled: root.interactive
+                  enabled: root.pickable
                   property real pressX: 0
                   property bool moved: false
 
